@@ -1,15 +1,15 @@
-use libc::{PROT_READ, PROT_WRITE, mprotect};
+use libc::{mprotect, PROT_READ, PROT_WRITE};
 use std::{ffi::c_void, io, sync::OnceLock};
 
-pub(crate) unsafe fn reserve(size: usize) -> io::Result<*mut c_void> {
+pub(crate) unsafe fn reserve(size: usize, aligment: usize) -> io::Result<*mut c_void> {
     #[cfg(unix)]
     {
-        use libc::{MAP_ANONYMOUS, MAP_FAILED, MAP_PRIVATE, PROT_NONE, mmap};
+        use libc::{mmap, MAP_ANONYMOUS, MAP_FAILED, MAP_PRIVATE, PROT_NONE};
         use std::ptr;
         let result_ptr = unsafe {
             mmap(
                 ptr::null_mut(),
-                size,
+                size + aligment,
                 PROT_NONE,
                 MAP_PRIVATE | MAP_ANONYMOUS,
                 -1,
@@ -18,8 +18,32 @@ pub(crate) unsafe fn reserve(size: usize) -> io::Result<*mut c_void> {
         };
 
         (result_ptr != MAP_FAILED)
-            .then_some(result_ptr)
+            .then(|| {
+                let aligment_result_ptr =
+                    result_ptr.with_addr(result_ptr.addr().next_multiple_of(aligment));
+
+                if aligment_result_ptr != result_ptr {
+                    unsafe {
+                        let aligment_start_over_size =
+                            aligment_result_ptr.addr() - result_ptr.addr();
+                        let aligment_end_over_size = aligment - aligment_start_over_size;
+                        let res = libc::munmap(result_ptr, aligment_start_over_size);
+                        if res != 0 {
+                            Err(io::Error::last_os_error())?
+                        }
+                        let res = libc::munmap(
+                            result_ptr.add(size).sub(aligment_end_over_size),
+                            aligment_end_over_size,
+                        );
+                        if res != 0 {
+                            Err(io::Error::last_os_error())?
+                        }
+                    }
+                }
+                Ok(aligment_result_ptr)
+            })
             .ok_or(io::Error::last_os_error())
+            .flatten()
     }
 }
 

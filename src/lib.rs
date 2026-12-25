@@ -16,6 +16,7 @@ use std::{
 };
 
 pub struct Stream {
+    end: usize,
     current: *mut u8,
     alloced: RangeSet<usize>,
 }
@@ -68,6 +69,7 @@ where
 impl Stream {
     const fn new() -> Self {
         Self {
+            end: 0,
             current: ptr::null_mut(),
             alloced: RangeSet::new(),
         }
@@ -114,10 +116,11 @@ where
     }
 
     fn init(&self) {
-        let start_space = unsafe { reserve(STREAMS_SIZE * STREAMS_COUNT) };
+        let start_space = unsafe { reserve(STREAMS_SIZE * STREAMS_COUNT, Self::block_size()) };
         if let Ok(reserve) = start_space {
             self.streams.iter().enumerate().for_each(|(i, stream)| {
                 let mut stream = stream.lock().unwrap();
+                stream.end = reserve.addr() + STREAMS_SIZE * (i + 1);
                 stream.current = unsafe { reserve.cast::<u8>().add(STREAMS_SIZE * i) };
             });
         } else {
@@ -204,6 +207,10 @@ where
         }
     }
 
+    fn len2usize(len: LEN) -> usize {
+        len.try_into().unwrap() * page_size()
+    }
+
     pub unsafe fn alloc(&self, layout: StreamLayout) -> *mut u8 {
         self.init_guard.get_or_init(|| {
             self.init();
@@ -226,6 +233,12 @@ where
                     let next_obj_addr =
                         not_aligment_next_obj_addr.next_multiple_of(layout.layout.align());
                     let obj_aligment_over_size = next_obj_addr - not_aligment_next_obj_addr;
+
+                    if obj_aligment_over_size > Self::block_size() - Self::meta_data_len() {
+                        next_block_addr += Self::block_size();
+                        continue;
+                    }
+
                     let size = Self::meta_data_len() + obj_aligment_over_size + size;
                     let real_size = (size >= Self::new_block_threshold())
                         .then(|| (size).next_multiple_of(page_size()));
@@ -237,7 +250,14 @@ where
                     if let Some(next) = is_disjoint {
                         next_block_addr = next;
                     } else {
-                        break (real_size, next_obj_addr);
+                        if (next_block_addr + real_size.unwrap_or_else(|| Self::block_size()))
+                            <= stream.end
+                        {
+                            break (real_size, next_obj_addr);
+                        } else {
+                            next_block_addr = stream.end - STREAMS_SIZE;
+                            stream.current = stream.current.with_addr(next_block_addr);
+                        }
                     }
                 };
 
@@ -275,7 +295,7 @@ where
             if rc.is_zero() {
                 let len = Self::get_block_len(&stream, ptr.addr());
                 let size = len
-                    .map(|len| len.try_into().unwrap() * page_size())
+                    .map(Self::len2usize)
                     .unwrap_or_else(|| Self::block_size());
                 let decommit_result =
                     unsafe { decommit(stream.current.with_addr(current_block_addr).cast(), size) };
@@ -290,14 +310,14 @@ where
                 // );
                 stream
                     .alloced
-                    .sub(current_block_addr..(current_block_addr + size));
+                    .sub(current_block_addr..(current_block_addr + size.next_multiple_of(Self::block_size())));
 
                 let cursor_in_block = (current_block_addr
                     ..(current_block_addr
                         + len
-                            .map(|len| len.try_into().unwrap())
+                            .map(Self::len2usize)
                             .unwrap_or_else(|| Self::block_size())))
-                    .contains(&ptr.addr());
+                    .contains(&stream.current.addr());
                 if cursor_in_block {
                     stream.current = stream.current.with_addr(current_block_addr);
                 }
