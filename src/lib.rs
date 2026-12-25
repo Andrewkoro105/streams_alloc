@@ -4,7 +4,7 @@ mod mem_api;
 use crate::{
     math::{
         checked_add_one::CheckedAddOne, checked_sub_one::CheckedSubOne, is_zero::IsZero,
-        mul_usize::MulUsize,
+        mul_usize::MulUsize, range_set::RangeSet, set_consts::SetConsts,
     },
     mem_api::{commit, decommit, page_size, reserve},
 };
@@ -17,6 +17,7 @@ use std::{
 
 pub struct Stream {
     current: *mut u8,
+    alloced: RangeSet<usize>,
 }
 
 pub struct StreamLayout {
@@ -24,6 +25,7 @@ pub struct StreamLayout {
     pub stream_id: Option<usize>,
 }
 
+#[repr(C)]
 struct MetaData<RC, LEN> {
     pub rc: RC,
     pub len: LEN,
@@ -49,13 +51,13 @@ pub struct StreamsAlloc<
 }
 
 unsafe impl<
-    const STREAMS_COUNT: usize,
-    const STREAMS_SIZE: usize,
-    const BLOCK_SIZE: usize,
-    const NEW_BLOCK_THRESHOLD: usize,
-    RC,
-    LEN,
-> Sync for StreamsAlloc<STREAMS_COUNT, STREAMS_SIZE, BLOCK_SIZE, NEW_BLOCK_THRESHOLD, RC, LEN>
+        const STREAMS_COUNT: usize,
+        const STREAMS_SIZE: usize,
+        const BLOCK_SIZE: usize,
+        const NEW_BLOCK_THRESHOLD: usize,
+        RC,
+        LEN,
+    > Sync for StreamsAlloc<STREAMS_COUNT, STREAMS_SIZE, BLOCK_SIZE, NEW_BLOCK_THRESHOLD, RC, LEN>
 where
     RC: CheckedAddOne + CheckedSubOne + IsZero + Copy,
     LEN: MulUsize + IsZero + TryFrom<usize> + Copy,
@@ -67,28 +69,24 @@ impl Stream {
     const fn new() -> Self {
         Self {
             current: ptr::null_mut(),
+            alloced: RangeSet::new(),
         }
     }
 }
 
-/// Алоцирует данные максимально подряд в рамках указанного потока.
-/// Обычно данные выделяются блоками указанного размера, но если аллокация превышает пороговую величену для данных выделяется отдельный блок.
-/// Следующий же блок всёравно начнётся с адреса кратнгого длине обычного блока.
-/// Каждый блок начинается с метаданных: Числа объектов в блоке и его длины.
-/// Если длина ровна 0 то это блок стандартного размера.
-/// Если блок не стандартного размера на нём может находится только 1 объект.
 impl<
-    const STREAMS_COUNT: usize,
-    const STREAMS_SIZE: usize,
-    const BLOCK_SIZE: usize,
-    const NEW_BLOCK_THRESHOLD: usize,
-    RC,
-    LEN,
-> StreamsAlloc<STREAMS_COUNT, STREAMS_SIZE, BLOCK_SIZE, NEW_BLOCK_THRESHOLD, RC, LEN>
+        const STREAMS_COUNT: usize,
+        const STREAMS_SIZE: usize,
+        const BLOCK_SIZE: usize,
+        const NEW_BLOCK_THRESHOLD: usize,
+        RC,
+        LEN,
+    > StreamsAlloc<STREAMS_COUNT, STREAMS_SIZE, BLOCK_SIZE, NEW_BLOCK_THRESHOLD, RC, LEN>
 where
-    RC: CheckedAddOne + CheckedSubOne + IsZero + Copy,
-    LEN: MulUsize + IsZero + TryFrom<usize> + Copy,
-    LEN::Error: Debug,
+    RC: CheckedAddOne + CheckedSubOne + IsZero + SetConsts + Copy,
+    LEN: MulUsize + IsZero + SetConsts + TryFrom<usize> + TryInto<usize> + Debug + Copy,
+    <LEN as TryFrom<usize>>::Error: Debug,
+    <LEN as TryInto<usize>>::Error: Debug,
 {
     #[allow(clippy::new_without_default)]
     pub const fn new() -> Self {
@@ -175,8 +173,35 @@ where
         (!len.is_zero()).then_some(len)
     }
 
-    fn meta_data_len() -> usize {
+    const fn meta_data_len() -> usize {
         mem::size_of::<MetaData<RC, LEN>>()
+    }
+
+    fn commit(&self, stream: &MutexGuard<Stream>, next_block_addr: usize, len: Option<usize>) {
+        let commit_result = unsafe {
+            commit(
+                stream.current.with_addr(next_block_addr).cast(),
+                len.unwrap_or(Self::block_size()),
+            )
+        };
+
+        if let Err(err) = commit_result {
+            panic!("alloc: {err}")
+        }
+
+        let meta_data = unsafe {
+            &mut *stream
+                .current
+                .with_addr(next_block_addr)
+                .cast::<MetaData<RC, LEN>>()
+        };
+
+        meta_data.rc.set_one();
+        if let Some(len) = len {
+            meta_data.len = (len / page_size()).try_into().unwrap();
+        } else {
+            meta_data.len.set_zero();
+        }
     }
 
     pub unsafe fn alloc(&self, layout: StreamLayout) -> *mut u8 {
@@ -188,96 +213,93 @@ where
             let mut stream = self.streams[stream_id].lock().unwrap();
 
             let addr = (stream.current.addr()).next_multiple_of(layout.layout.align());
-            let next_block_addr = addr.next_multiple_of(Self::block_size());
+            let next_block_addr = stream.current.addr().next_multiple_of(Self::block_size());
             let size = layout.layout.size();
             if size < Self::new_block_threshold() && next_block_addr - addr >= size {
                 Self::add_rc(&stream, addr);
                 stream.current = stream.current.with_addr(addr + size);
                 stream.current.with_addr(addr)
             } else {
-                if size < Self::new_block_threshold() {
-                    let commit_result = unsafe {
-                        commit(
-                            stream.current.with_addr(next_block_addr).cast(),
-                            Self::block_size(),
-                        )
-                    };
+                let mut next_block_addr = next_block_addr;
+                let (real_size, next_obj_addr) = loop {
+                    let not_aligment_next_obj_addr = next_block_addr + Self::meta_data_len();
+                    let next_obj_addr =
+                        not_aligment_next_obj_addr.next_multiple_of(layout.layout.align());
+                    let obj_aligment_over_size = next_obj_addr - not_aligment_next_obj_addr;
+                    let size = Self::meta_data_len() + obj_aligment_over_size + size;
+                    let real_size = (size >= Self::new_block_threshold())
+                        .then(|| (size).next_multiple_of(page_size()));
 
-                    if let Err(err) = commit_result {
-                        panic!("alloc: {err}")
-                    }
-
-                    let meta_data = unsafe {
-                        &mut *stream
-                            .current
-                            .with_addr(next_block_addr)
-                            .cast::<MetaData<RC, LEN>>()
-                    };
-
-                    meta_data.rc = meta_data.rc.checked_add_one().unwrap();
-                    meta_data.len = 0usize.try_into().unwrap();
-
-                    stream.current = stream
-                        .current
-                        .with_addr(next_block_addr + Self::meta_data_len() + size);
-                } else {
-                    let real_size = (Self::meta_data_len() + size).next_multiple_of(page_size());
-                    let commit_result = unsafe {
-                        commit(stream.current.with_addr(next_block_addr).cast(), real_size)
-                    };
-
-                    if let Err(err) = commit_result {
-                        panic!("alloc: {err}")
-                    }
-
-                    let meta_data = unsafe {
-                        &mut *stream
-                            .current
-                            .with_addr(next_block_addr)
-                            .cast::<MetaData<RC, LEN>>()
-                    };
-
-                    meta_data.rc = meta_data.rc.checked_add_one().unwrap();
-                    meta_data.len = (real_size / page_size()).try_into().unwrap();
-
-                    stream.current = stream.current.with_addr(
-                        next_block_addr + real_size.next_multiple_of(Self::block_size()),
+                    let is_disjoint = stream.alloced.is_disjoint(
+                        &(next_block_addr
+                            ..(next_block_addr + real_size.unwrap_or(Self::block_size()))),
                     );
-                }
-                stream
-                    .current
-                    .with_addr(next_block_addr + Self::meta_data_len())
+                    if let Some(next) = is_disjoint {
+                        next_block_addr = next;
+                    } else {
+                        break (real_size, next_obj_addr);
+                    }
+                };
+
+                self.commit(&stream, next_block_addr, real_size);
+
+                let all_size =
+                    real_size.map(|real_size| real_size.next_multiple_of(Self::block_size()));
+                // println!(
+                //     "alloc new bloc {stream_id}: {next_block_addr}..{} [{real_size:?}]",
+                //     next_block_addr + size
+                // );
+                stream.alloced.add(
+                    next_block_addr..(next_block_addr + all_size.unwrap_or(Self::block_size())),
+                );
+
+                stream.current = stream.current.with_addr(
+                    all_size
+                        .map(|size| next_block_addr + size)
+                        .unwrap_or_else(|| next_obj_addr + size),
+                );
+
+                stream.current.with_addr(next_obj_addr)
             }
         } else {
+            // println!("alloc fallback");
             unsafe { std::alloc::alloc(layout.layout) }
         }
     }
 
     pub unsafe fn dealloc(&self, ptr: *mut u8, layout: StreamLayout) {
         if let Some(stream_id) = layout.stream_id {
-            let stream = self.streams[stream_id].lock().unwrap();
+            let mut stream = self.streams[stream_id].lock().unwrap();
 
             let (current_block_addr, rc) = Self::sub_rc(&stream, ptr.addr());
             if rc.is_zero() {
                 let len = Self::get_block_len(&stream, ptr.addr());
-                let decommit_result = if let Some(len) = len {
-                    unsafe {
-                        decommit(
-                            stream.current.with_addr(current_block_addr).cast(),
-                            len.mul_usize(page_size()),
-                        )
-                    }
-                } else {
-                    unsafe {
-                        decommit(
-                            stream.current.with_addr(current_block_addr).cast(),
-                            Self::block_size(),
-                        )
-                    }
-                };
+                let size = len
+                    .map(|len| len.try_into().unwrap() * page_size())
+                    .unwrap_or_else(|| Self::block_size());
+                let decommit_result =
+                    unsafe { decommit(stream.current.with_addr(current_block_addr).cast(), size) };
 
                 if let Err(err) = decommit_result {
                     panic!("alloc: {err}")
+                }
+
+                // println!(
+                //     "dealloc bloc {stream_id}: {current_block_addr}..{} [{len:?}]",
+                //     current_block_addr + size
+                // );
+                stream
+                    .alloced
+                    .sub(current_block_addr..(current_block_addr + size));
+
+                let cursor_in_block = (current_block_addr
+                    ..(current_block_addr
+                        + len
+                            .map(|len| len.try_into().unwrap())
+                            .unwrap_or_else(|| Self::block_size())))
+                    .contains(&ptr.addr());
+                if cursor_in_block {
+                    stream.current = stream.current.with_addr(current_block_addr);
                 }
             }
         } else {
@@ -291,109 +313,255 @@ fn prev_multiple_of(n: usize, rhs: usize) -> usize {
 }
 
 #[cfg(test)]
-mod test {
+mod tests {
+    use super::*;
     use std::alloc::Layout;
-
-    use crate::{StreamLayout, StreamsAlloc};
+    use std::thread;
 
     #[test]
-    fn one_stream_test() {
-        static alloc: StreamsAlloc<1> = StreamsAlloc::new();
+    fn test_sequential_and_alignment() {
+        static ALLOC: StreamsAlloc<1> = StreamsAlloc::new();
 
-        struct A {
-            pub a: u8,
-            pub b: u64,
-            pub c: u128,
-            pub s: String,
+        #[repr(align(64))]
+        struct Aligned64([u8; 64]);
+
+        let l1 = Layout::new::<u8>();
+        let l2 = Layout::new::<Aligned64>();
+
+        unsafe {
+            let p1 = ALLOC.alloc(StreamLayout {
+                layout: l1,
+                stream_id: Some(0),
+            });
+            p1.write(0xAA);
+
+            let p2 = ALLOC.alloc(StreamLayout {
+                layout: l2,
+                stream_id: Some(0),
+            });
+            assert_eq!(
+                p2.addr() % 64,
+                0,
+                "Указатель должен быть выровнен по 64 байтам"
+            );
+            assert!(p2.addr() > p1.addr());
+            p2.cast::<Aligned64>().write(Aligned64([0xBB; 64]));
+
+            assert_eq!(p1.read(), 0xAA);
+            assert_eq!((*p2.cast::<Aligned64>()).0[0], 0xBB);
+
+            ALLOC.dealloc(
+                p1,
+                StreamLayout {
+                    layout: l1,
+                    stream_id: Some(0),
+                },
+            );
+            ALLOC.dealloc(
+                p2,
+                StreamLayout {
+                    layout: l2,
+                    stream_id: Some(0),
+                },
+            );
         }
-        struct B {
-            pub v: Vec<A>,
-            pub a: isize,
+    }
+
+    #[test]
+    fn test_block_overflow() {
+        static ALLOC: StreamsAlloc<1, STREAMS_SIZE_512GB, 4, 2> = StreamsAlloc::new();
+        let page = page_size();
+        let block_bytes = page * 4;
+
+        let layout = Layout::from_size_align(1024, 8).unwrap();
+        let mut ptrs = Vec::new();
+
+        unsafe {
+            for i in 0..20u8 {
+                let p = ALLOC.alloc(StreamLayout {
+                    layout,
+                    stream_id: Some(0),
+                });
+                p.write_bytes(i, 1024);
+                ptrs.push(p);
+            }
+
+            let first_block = ptrs[0].addr() & !(block_bytes - 1);
+            let sixteenth_block = ptrs[15].addr() & !(block_bytes - 1);
+            assert_eq!(sixteenth_block - first_block, block_bytes);
+
+            for (i, &p) in ptrs.iter().enumerate() {
+                assert_eq!(p.read(), i as u8);
+            }
+
+            for p in ptrs {
+                ALLOC.dealloc(
+                    p,
+                    StreamLayout {
+                        layout,
+                        stream_id: Some(0),
+                    },
+                );
+            }
         }
+    }
 
-        let a = A {
-            a: 1,
-            b: 1000,
-            c: 1000000000,
-            s: "test".to_owned(),
-        };
+    #[test]
+    fn test_large_allocation() {
+        static ALLOC: StreamsAlloc<1, STREAMS_SIZE_512GB, 4, 2> = StreamsAlloc::new();
+        let page = page_size();
+        let block_bytes = page * 4;
 
-        let a2 = A {
-            a: 2,
-            b: 2000,
-            c: 2000000000,
-            s: "test2".to_owned(),
-        };
-
-        let b = B {
-            a: -300,
-            v: vec![
-                A {
-                    a: 3,
-                    b: 3000,
-                    c: 3000000000,
-                    s: "test3".to_owned(),
-                },
-                A {
-                    a: 4,
-                    b: 4000,
-                    c: 4000000000,
-                    s: "test4".to_owned(),
-                },
-                A {
-                    a: 5,
-                    b: 5000,
-                    c: 5000000000,
-                    s: "test5".to_owned(),
-                },
-            ],
-        };
-        let a_ptr = unsafe {
-            alloc.alloc(StreamLayout {
-                stream_id: Some(0),
-                layout: Layout::for_value(&a),
-            })
-        };
-        let a2_ptr = unsafe {
-            alloc.alloc(StreamLayout {
-                stream_id: Some(0),
-                layout: Layout::for_value(&a2),
-            })
-        };
-        let b_ptr = unsafe {
-            alloc.alloc(StreamLayout {
-                stream_id: Some(0),
-                layout: Layout::for_value(&b),
-            })
-        };
-
-        println!(
-            "a_ptr: {} (0), a2_ptr: {} ({}), b_ptr: {} ({})",
-            a_ptr.addr(),
-            a2_ptr.addr(),
-            a2_ptr.addr() - a_ptr.addr(),
-            b_ptr.addr(),
-            b_ptr.addr() - a2_ptr.addr(),
-        );
-
+        let small_layout = Layout::new::<u64>();
+        let large_layout = Layout::from_size_align(page * 3, 16).unwrap();
 
         unsafe {
-            alloc.dealloc(a_ptr, StreamLayout {
+            let p_small1 = ALLOC.alloc(StreamLayout {
+                layout: small_layout,
                 stream_id: Some(0),
-                layout: Layout::for_value(&a),
-            })
-        };
+            });
+            p_small1.cast::<u64>().write(111);
+
+            let p_large = ALLOC.alloc(StreamLayout {
+                layout: large_layout,
+                stream_id: Some(0),
+            });
+            p_large.write_bytes(0xFF, page * 3);
+
+            let p_small2 = ALLOC.alloc(StreamLayout {
+                layout: small_layout,
+                stream_id: Some(0),
+            });
+            p_small2.cast::<u64>().write(222);
+
+            let large_block_start = p_large.addr() & !(block_bytes - 1);
+            let next_block_start = p_small2.addr() & !(block_bytes - 1);
+            assert_eq!(next_block_start - large_block_start, block_bytes);
+
+            assert_eq!(p_small1.cast::<u64>().read(), 111);
+            assert_eq!(p_small2.cast::<u64>().read(), 222);
+
+            ALLOC.dealloc(
+                p_small1,
+                StreamLayout {
+                    layout: small_layout,
+                    stream_id: Some(0),
+                },
+            );
+            ALLOC.dealloc(
+                p_large,
+                StreamLayout {
+                    layout: large_layout,
+                    stream_id: Some(0),
+                },
+            );
+            ALLOC.dealloc(
+                p_small2,
+                StreamLayout {
+                    layout: small_layout,
+                    stream_id: Some(0),
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn test_decommit_and_reuse_active_block() {
+        static ALLOC: StreamsAlloc<1> = StreamsAlloc::new();
+        let layout = Layout::new::<u128>();
+
         unsafe {
-            alloc.dealloc(a2_ptr, StreamLayout {
+            let p1 = ALLOC.alloc(StreamLayout {
+                layout,
                 stream_id: Some(0),
-                layout: Layout::for_value(&a2),
+            });
+            p1.cast::<u128>().write(0xDEADBEEF);
+            ALLOC.dealloc(
+                p1,
+                StreamLayout {
+                    layout,
+                    stream_id: Some(0),
+                },
+            );
+
+            let p2 = ALLOC.alloc(StreamLayout {
+                layout,
+                stream_id: Some(0),
+            });
+            p2.cast::<u128>().write(0xCAFEBABE);
+            assert_eq!(p2.cast::<u128>().read(), 0xCAFEBABE);
+
+            ALLOC.dealloc(
+                p2,
+                StreamLayout {
+                    layout,
+                    stream_id: Some(0),
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn test_multiple_streams_and_multithreading() {
+        const STREAMS: usize = 4;
+        static ALLOC: StreamsAlloc<STREAMS> = StreamsAlloc::new();
+
+        let handles: Vec<_> = (0..STREAMS)
+            .map(|stream_id| {
+                thread::spawn(move || {
+                    let layout = Layout::new::<usize>();
+                    let mut ptrs = Vec::with_capacity(500);
+
+                    unsafe {
+                        for i in 0..500 {
+                            let p = ALLOC.alloc(StreamLayout {
+                                layout,
+                                stream_id: Some(stream_id),
+                            });
+                            p.cast::<usize>().write(stream_id * 10_000 + i);
+                            ptrs.push(p);
+                        }
+
+                        for (i, &p) in ptrs.iter().enumerate() {
+                            assert_eq!(p.cast::<usize>().read(), stream_id * 10_000 + i);
+                            ALLOC.dealloc(
+                                p,
+                                StreamLayout {
+                                    layout,
+                                    stream_id: Some(stream_id),
+                                },
+                            );
+                        }
+                    }
+                })
             })
-        };
+            .collect();
+
+        for h in handles {
+            h.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn test_system_fallback() {
+        static ALLOC: StreamsAlloc<1> = StreamsAlloc::new();
+        let layout = Layout::new::<[u64; 4]>();
+
         unsafe {
-            alloc.dealloc(b_ptr, StreamLayout {
-                stream_id: Some(0),
-                layout: Layout::for_value(&b),
-            })
-        };
+            let p = ALLOC.alloc(StreamLayout {
+                layout,
+                stream_id: None,
+            });
+            assert!(!p.is_null());
+            p.cast::<[u64; 4]>().write([1, 2, 3, 4]);
+            assert_eq!(p.cast::<[u64; 4]>().read(), [1, 2, 3, 4]);
+            ALLOC.dealloc(
+                p,
+                StreamLayout {
+                    layout,
+                    stream_id: None,
+                },
+            );
+        }
     }
 }
