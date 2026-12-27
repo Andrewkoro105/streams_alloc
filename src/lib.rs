@@ -21,6 +21,7 @@ pub struct Stream {
     alloced: RangeSet<usize>,
 }
 
+#[derive(Debug)]
 pub struct StreamLayout {
     pub layout: std::alloc::Layout,
     pub stream_id: Option<usize>,
@@ -325,6 +326,10 @@ where
         } else {
             unsafe { std::alloc::dealloc(ptr, layout.layout) }
         }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.streams.iter().all(|strem| strem.lock().unwrap().alloced.is_empty())
     }
 }
 

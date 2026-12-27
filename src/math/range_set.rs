@@ -112,4 +112,8 @@ impl<T: Ord + Copy + Debug> RangeSet<T> {
     pub fn contains_start(&self, value: T) -> bool {
         self.ranges.iter().any(|r| r.start == value)
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
+    }
 }

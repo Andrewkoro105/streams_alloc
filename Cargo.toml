@@ -5,3 +5,5 @@ edition = "2021"
 
 [dependencies]
 libc = "0.2.191"
+afl = "0.19"
+arbitrary = { version = "1", features = ["derive"] }
