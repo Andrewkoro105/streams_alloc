@@ -1,5 +1,7 @@
 pub mod math;
+pub mod r#box;
 mod mem_api;
+pub(crate) mod drop_guard;
 
 use crate::{
     math::{
@@ -33,6 +35,11 @@ struct MetaData<RC, LEN> {
     pub len: LEN,
 }
 
+pub trait StreamsAllocator {
+    unsafe fn alloc(&self, layout: StreamLayout) -> *mut u8;
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: StreamLayout);
+}
+
 pub const STREAMS_SIZE_512GB: usize = 549755813888;
 
 pub struct StreamsAlloc<
@@ -43,9 +50,10 @@ pub struct StreamsAlloc<
     RC = u32,
     LEN = u16,
 > where
-    RC: CheckedAddOne + CheckedSubOne + IsZero + Copy,
-    LEN: MulUsize + IsZero + TryFrom<usize> + Copy,
-    LEN::Error: Debug,
+    RC: CheckedAddOne + CheckedSubOne + IsZero + SetConsts + Copy,
+    LEN: MulUsize + IsZero + SetConsts + TryFrom<usize> + TryInto<usize> + Debug + Copy,
+    <LEN as TryFrom<usize>>::Error: Debug,
+    <LEN as TryInto<usize>>::Error: Debug,
 {
     streams: [Mutex<Stream>; STREAMS_COUNT],
     init_guard: OnceLock<()>,
@@ -61,9 +69,10 @@ unsafe impl<
         LEN,
     > Sync for StreamsAlloc<STREAMS_COUNT, STREAMS_SIZE, BLOCK_SIZE, NEW_BLOCK_THRESHOLD, RC, LEN>
 where
-    RC: CheckedAddOne + CheckedSubOne + IsZero + Copy,
-    LEN: MulUsize + IsZero + TryFrom<usize> + Copy,
-    LEN::Error: Debug,
+    RC: CheckedAddOne + CheckedSubOne + IsZero + SetConsts + Copy,
+    LEN: MulUsize + IsZero + SetConsts + TryFrom<usize> + TryInto<usize> + Debug + Copy,
+    <LEN as TryFrom<usize>>::Error: Debug,
+    <LEN as TryInto<usize>>::Error: Debug,
 {
 }
 
@@ -212,7 +221,30 @@ where
         len.try_into().unwrap() * page_size()
     }
 
-    pub unsafe fn alloc(&self, layout: StreamLayout) -> *mut u8 {
+    pub fn is_empty(&self) -> bool {
+        self.streams.iter().all(|strem| strem.lock().unwrap().alloced.is_empty())
+    }
+}
+
+fn prev_multiple_of(n: usize, rhs: usize) -> usize {
+    n - (n % rhs)
+}
+
+impl<
+        const STREAMS_COUNT: usize,
+        const STREAMS_SIZE: usize,
+        const BLOCK_SIZE: usize,
+        const NEW_BLOCK_THRESHOLD: usize,
+        RC,
+        LEN,
+    > StreamsAllocator for StreamsAlloc<STREAMS_COUNT, STREAMS_SIZE, BLOCK_SIZE, NEW_BLOCK_THRESHOLD, RC, LEN>
+where
+    RC: CheckedAddOne + CheckedSubOne + IsZero + SetConsts + Copy,
+    LEN: MulUsize + IsZero + SetConsts + TryFrom<usize> + TryInto<usize> + Debug + Copy,
+    <LEN as TryFrom<usize>>::Error: Debug,
+    <LEN as TryInto<usize>>::Error: Debug,
+{
+    unsafe fn alloc(&self, layout: StreamLayout) -> *mut u8 {
         self.init_guard.get_or_init(|| {
             self.init();
         });
@@ -288,7 +320,7 @@ where
         }
     }
 
-    pub unsafe fn dealloc(&self, ptr: *mut u8, layout: StreamLayout) {
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: StreamLayout) {
         if let Some(stream_id) = layout.stream_id {
             let mut stream = self.streams[stream_id].lock().unwrap();
 
@@ -327,14 +359,6 @@ where
             unsafe { std::alloc::dealloc(ptr, layout.layout) }
         }
     }
-
-    pub fn is_empty(&self) -> bool {
-        self.streams.iter().all(|strem| strem.lock().unwrap().alloced.is_empty())
-    }
-}
-
-fn prev_multiple_of(n: usize, rhs: usize) -> usize {
-    n - (n % rhs)
 }
 
 #[cfg(test)]

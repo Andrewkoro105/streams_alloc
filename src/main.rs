@@ -2,7 +2,7 @@ use arbitrary::{Arbitrary, Unstructured};
 use std::alloc::Layout;
 use std::cell::RefCell;
 use std::sync::Once;
-use streams_alloc::{StreamLayout, StreamsAlloc}; // замените на имя вашего крейта
+use streams_alloc::{StreamLayout, StreamsAlloc, StreamsAllocator}; // замените на имя вашего крейта
 
 thread_local! {
     static CURRENT_OPS: RefCell<String> = const { RefCell::new(String::new()) };
